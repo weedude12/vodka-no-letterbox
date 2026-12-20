@@ -1,0 +1,550 @@
+From 3a6ea3d7d11808740d37b910676344e7937a3ecf Mon Sep 17 00:00:00 2001
+From: Ryan <ryan@localhost>
+Date: Fri, 11 Dec 2026 20:22:48 -0500
+Subject: [PATCH] Remove letterboxing: LARP_NO_LETTERBOX and a launcher toggle
+
+With LARP_NO_LETTERBOX=1 (launcher: Display > Remove letterboxing) the
+title's letterbox height is made 0 in its code, before the title runs: the
+instruction that produces it, vmulps xmm0, xmm2, xmm0 (c5 e8 59 c0) at
+title+0x1914942, becomes vxorps xmm0, xmm2, xmm2 (c5 e8 57 c2). The bytes at
+and around the site are compared first; on any other build nothing is
+written.
+
+With a height of 0 the game makes no bars at all: no inset scissor, none of
+the passes that paint them, and no slide-in. The scene is already rendered
+behind them, so nothing is stretched. The intro's title cards are a movie
+with the bars in its frames and keep them.
+
+The patch site was found by DriveLab
+(https://codefloe.com/eswrg1243124srg/DriveLab, MIT,
+src/helpers/test_letterbox_code.py). It replaces this PR's first approach
+(widening the cinematic scissor and skipping three bar-drawing shaders).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ apps/larp/src/hooks.rs                        | 87 +++++++++++++++++++
+ apps/larp/src/run.rs                          |  1 +
+ crates/larp-gpu/src/draw.rs                   | 15 ++++
+ crates/larp-gpu/src/lib.rs                    |  1 +
+ crates/larp-gpu/src/pipeline/manifest.rs      |  4 +-
+ launcher/src-tauri/src/config.rs              |  3 +
+ launcher/src-tauri/src/process/environment.rs |  4 +
+ .../src-tauri/src/process/tests_contract.rs   |  2 +-
+ .../src-tauri/src/process/tests_launch.rs     |  2 +
+ launcher/src-tauri/src/tests_contract.rs      |  2 +-
+ launcher/src/controls.ts                      |  7 ++
+ launcher/src/locales/ar.ts                    |  2 +
+ launcher/src/locales/de.ts                    |  2 +
+ launcher/src/locales/es.ts                    |  2 +
+ launcher/src/locales/fr.ts                    |  2 +
+ launcher/src/locales/it.ts                    |  2 +
+ launcher/src/locales/ja.ts                    |  2 +
+ launcher/src/locales/ko.ts                    |  2 +
+ launcher/src/locales/pl.ts                    |  2 +
+ launcher/src/locales/pt-BR.ts                 |  2 +
+ launcher/src/locales/ru.ts                    |  2 +
+ launcher/src/locales/tr.ts                    |  2 +
+ launcher/src/locales/zh-CN.ts                 |  2 +
+ launcher/src/locales/zh-TW.ts                 |  2 +
+ launcher/src/pages/settings/copy.ts           |  4 +
+ launcher/src/pages/settings/sections.ts       |  2 +-
+ launcher/src/types.ts                         |  1 +
+ 27 files changed, 157 insertions(+), 4 deletions(-)
+
+diff --git a/apps/larp/src/hooks.rs b/apps/larp/src/hooks.rs
+index 7c892c08..2949c1da 100644
+--- a/apps/larp/src/hooks.rs
++++ b/apps/larp/src/hooks.rs
+@@ -2941,6 +2941,49 @@ pub fn aim_vignette(blake3_hex: &str, base: usize) {
+     }
+ }
+ 
++const LETTERBOX_SITE: usize = 0x191_4942;
++/// The bytes before, at and after the letterbox height instruction on game build 1.0.2.1.
++const LETTERBOX_GUARDS: [(usize, &[u8]); 3] = [
++    (0x191_4932, &[0xC5, 0xFB, 0x10, 0x15, 0x92, 0xCD, 0xFA, 0x07]),
++    (LETTERBOX_SITE, &[0xC5, 0xE8, 0x59, 0xC0]),
++    (0x191_4946, &[0xC5, 0xF8, 0x13, 0x05, 0x8A, 0xCD, 0xFA, 0x07]),
++];
++
++/// The first guard whose bytes differ: its rva, the bytes found and the bytes expected.
++fn letterbox_mismatch<'a>(read: impl Fn(usize, usize) -> &'a [u8]) -> Option<(usize, &'a [u8], &'static [u8])> {
++    LETTERBOX_GUARDS.iter().find_map(|&(rva, bytes)| {
++        let found = read(rva, bytes.len());
++        (found != bytes).then_some((rva, found, bytes))
++    })
++}
++
++/// Removes the cinematic bars at their source when "Remove letterboxing" asks for it
++/// (`larp_gpu::no_letterbox`): the instruction that makes the letterbox height,
++/// `vmulps xmm0, xmm2, xmm0` (`c5 e8 59 c0`) at title+0x1914942, becomes
++/// `vxorps xmm0, xmm2, xmm2` (`c5 e8 57 c2`), so the height is 0. The bytes before and after it
++/// are compared first, so another build (or another mod's patch there) is left alone. Call before
++/// the title runs.
++///
++/// Found by DriveLab (codefloe.com/eswrg1243124srg/DriveLab, MIT,
++/// `src/helpers/test_letterbox_code.py`), for game build 1.0.2.1.
++pub fn letterbox(base: usize) {
++    if !larp_gpu::no_letterbox() {
++        return;
++    }
++    // SAFETY: reads of the image's code, mapped at `base`, before the title runs.
++    let read = |rva: usize, len: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) };
++    if let Some((rva, found, bytes)) = letterbox_mismatch(read) {
++        tracing::warn!("hook: letterbox height not patched: title+{rva:#x} is {found:02x?}, expected {bytes:02x?} (another build?)");
++        return;
++    }
++    // SAFETY: the bytes around and at the site compared above, no title code runs yet; the
++    // write keeps the instruction's length (4 bytes, the last two changed).
++    match unsafe { larp_loader::patch(base + LETTERBOX_SITE + 2, &[0x59, 0xC0], &[0x57, 0xC2]) } {
++        Ok(()) => tracing::info!("hook: letterbox height made 0 at title+{LETTERBOX_SITE:#x} (vmulps -> vxorps; found by DriveLab)"),
++        Err(e) => tracing::warn!("hook: letterbox height not patched: {e}"),
++    }
++}
++
+ /// The title's camera selector as it was, the accessor of the object that
+ /// holds the view mode, and the mode's offset in it
+ /// (`larp_game::hooks::FirstPerson`).
+@@ -3720,3 +3763,47 @@ mod backbuffer_budget_tests {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod letterbox_tests {
++    use super::{letterbox_mismatch, LETTERBOX_GUARDS, LETTERBOX_SITE};
++
++    /// A stand-in image covering the guarded range, filled with the expected bytes.
++    fn image() -> (usize, Vec<u8>) {
++        let start = LETTERBOX_GUARDS.iter().map(|g| g.0).min().unwrap();
++        let end = LETTERBOX_GUARDS.iter().map(|(rva, b)| rva + b.len()).max().unwrap();
++        let mut code = vec![0xCC; end - start];
++        for (rva, bytes) in LETTERBOX_GUARDS {
++            code[rva - start..rva - start + bytes.len()].copy_from_slice(bytes);
++        }
++        (start, code)
++    }
++
++    #[test]
++    fn the_shipping_bytes_match() {
++        let (start, code) = image();
++        assert!(letterbox_mismatch(|rva, len| &code[rva - start..rva - start + len]).is_none());
++    }
++
++    #[test]
++    fn any_changed_guard_byte_leaves_the_title_alone() {
++        let (start, clean) = image();
++        for (rva, bytes) in LETTERBOX_GUARDS {
++            for i in 0..bytes.len() {
++                let mut code = clean.clone();
++                code[rva - start + i] ^= 0xFF;
++                let found = letterbox_mismatch(|r, len| &code[r - start..r - start + len]);
++                assert_eq!(found.map(|f| f.0), Some(rva), "title+{:#x} changed", rva + i);
++            }
++        }
++    }
++
++    #[test]
++    fn an_already_patched_site_is_not_patched_twice() {
++        let (start, mut code) = image();
++        let at = LETTERBOX_SITE - start;
++        code[at + 2..at + 4].copy_from_slice(&[0x57, 0xC2]);
++        let found = letterbox_mismatch(|r, len| &code[r - start..r - start + len]);
++        assert_eq!(found.map(|f| f.0), Some(LETTERBOX_SITE));
++    }
++}
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index fc403aa7..c9efc043 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -331,6 +331,7 @@ pub fn run(
+     crate::hooks::turn_limit(&hash, image.base());
+     crate::hooks::population(&hash, image.base());
+     crate::hooks::aim_vignette(&hash, image.base());
++    crate::hooks::letterbox(image.base());
+     crate::hooks::rain_height_range(&hash, image.base());
+     crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
+     crate::record_room::install(&hash, image.base());
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index fbe11f29..7d1c3dd4 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -14758,6 +14758,21 @@ pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
+     unsafe { list.list.RSSetScissorRects(rects) };
+ }
+ 
++/// "Remove letterboxing" (`LARP_NO_LETTERBOX=1`, the launcher's toggle): the cinematic bars of
++/// cutscenes and the idle camera are not made, as `apps/larp` `hooks::letterbox` makes the
++/// title's letterbox height 0 in its code. The camera covers the whole picture, so the scene that
++/// was behind the bars shows, not stretched. Read once, before the title runs.
++pub fn no_letterbox() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("LARP_NO_LETTERBOX").is_ok_and(|v| v.trim() == "1");
++        if on {
++            tracing::info!("letterbox: cinematic bars removed (LARP_NO_LETTERBOX=1)");
++        }
++        on
++    })
++}
++
+ pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
+     // SAFETY: an open list.
+     unsafe { list.list.OMSetBlendFactor(factor) };
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 460a1579..d789fa6b 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -154,6 +154,7 @@ pub use host::{
+     on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
+     require_gameplay_device, set_frame_threads, window_input,
+ };
++pub use draw::no_letterbox;
+ pub use hostmem::title_wc_heap;
+ pub use titleviews::title_memory_view;
+ /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 801189b8..c7e0fd96 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -206,6 +206,8 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_WEATHER",
+     "LARP_WEATHER_FIX",
+     "LARP_RAIN_FIX",
++    // A CPU patch of the title's letterbox height: no shader or pipeline changes.
++    "LARP_NO_LETTERBOX",
+     "LARP_VSYNC",
+     "LARP_NO_TEARING",
+     "LARP_PERF_OVERLAY",
+@@ -1067,7 +1069,7 @@ mod tests {
+         };
+         for key in [
+             "LARP_LOADED_DETILE", "LARP_SDL", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS", "LARP_HDR_REFRESH",
+-            "LARP_NO_TEARING", "LARP_PERF_OVERLAY", "LARP_PANEL_SCALE", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
++            "LARP_NO_TEARING", "LARP_NO_LETTERBOX", "LARP_PERF_OVERLAY", "LARP_PANEL_SCALE", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
+             "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
+             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
+             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_DSTORAGE_PRIORITY",
+diff --git a/launcher/src-tauri/src/config.rs b/launcher/src-tauri/src/config.rs
+index 3fd3e40e..644864eb 100644
+--- a/launcher/src-tauri/src/config.rs
++++ b/launcher/src-tauri/src/config.rs
+@@ -102,6 +102,8 @@ pub struct LaunchOptions {
+     pub game_language: String,
+     pub ultrawide: bool,
+     pub disable_native_mods: bool,
++    /// `LARP_NO_LETTERBOX`: the cinematic bars of cutscenes and the idle camera removed.
++    pub no_letterbox: bool,
+     pub allow_tearing: bool,
+     pub vsync: bool,
+     pub async_compute: bool,
+@@ -182,6 +184,7 @@ impl Default for LaunchOptions {
+             game_language: "auto".into(),
+             ultrawide: false,
+             disable_native_mods: false,
++            no_letterbox: false,
+             allow_tearing: true,
+             vsync: false,
+             async_compute: true,
+diff --git a/launcher/src-tauri/src/process/environment.rs b/launcher/src-tauri/src/process/environment.rs
+index 742f520b..e39d807d 100644
+--- a/launcher/src-tauri/src/process/environment.rs
++++ b/launcher/src-tauri/src/process/environment.rs
+@@ -93,6 +93,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
+     "LARP_GAME_LANGUAGE",
+     "LARP_ULTRAWIDE",
+     "LARP_MODS_DIR",
++    "LARP_NO_LETTERBOX",
+     "LARP_NO_TEARING",
+     "LARP_VSYNC",
+     "LARP_ASYNC_COMPUTE",
+@@ -495,6 +496,9 @@ fn build_for_adapter(
+     if !launch.game_language.is_empty() && launch.game_language != "auto" {
+         child.env("LARP_GAME_LANGUAGE", &launch.game_language);
+     }
++    if launch.no_letterbox {
++        child.env("LARP_NO_LETTERBOX", "1");
++    }
+     if !launch.allow_tearing {
+         child.env("LARP_NO_TEARING", "1");
+     }
+diff --git a/launcher/src-tauri/src/process/tests_contract.rs b/launcher/src-tauri/src/process/tests_contract.rs
+index c77e702a..7f708e5a 100644
+--- a/launcher/src-tauri/src/process/tests_contract.rs
++++ b/launcher/src-tauri/src/process/tests_contract.rs
+@@ -497,7 +497,7 @@ const MANAGED: &str = "
+     LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
+     STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
+     DLSS_INT8 DLSS_INT8_DIR DLSS_INT8_FG OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
+-    HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE
++    HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_LETTERBOX NO_TEARING VSYNC ASYNC_COMPUTE
+     WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
+     KEPT_MIPS_MB DSTORAGE_CACHE_GB RESOLUTION DISPLAY_MODE HDR HDR_PAPER_WHITE FRAME_RATE UPSCALER
+     UPSCALER_SCALE SHARPENING SHARPENER RR FRAME_GENERATION FRAME_GENERATOR REFLEX
+diff --git a/launcher/src-tauri/src/process/tests_launch.rs b/launcher/src-tauri/src/process/tests_launch.rs
+index 1fa3aed7..8e56056e 100644
+--- a/launcher/src-tauri/src/process/tests_launch.rs
++++ b/launcher/src-tauri/src/process/tests_launch.rs
+@@ -919,6 +919,7 @@ fn every_key_prepare_command_sets_is_managed() {
+     launch.dlss_int8 = "m-int8".into();
+     launch.ultimate_edition = true;
+     launch.allow_tearing = false;
++    launch.no_letterbox = true;
+     launch.ds_input = PlayStationInput::Native;
+     launch.ds_triggers = false;
+     launch.ds_haptics = false;
+@@ -938,6 +939,7 @@ fn every_key_prepare_command_sets_is_managed() {
+     for key in [
+         "LARP_RESOLUTION",
+         "LARP_NO_TEARING",
++        "LARP_NO_LETTERBOX",
+         "LARP_MIP_BIAS",
+         "LARP_KEPT_MIPS_MB",
+         "LARP_DSTORAGE_CACHE_GB",
+diff --git a/launcher/src-tauri/src/tests_contract.rs b/launcher/src-tauri/src/tests_contract.rs
+index 16abdcda..4d9561c3 100644
+--- a/launcher/src-tauri/src/tests_contract.rs
++++ b/launcher/src-tauri/src/tests_contract.rs
+@@ -85,7 +85,7 @@ fn empty_config_has_the_windows_wire_defaults() {
+             "dlssPreset": "default", "dlssInt8": "off", "rt": "hardware", "mipBias": null,
+             "subrenderWorkers": 0, "lazyPipelines": false, "prepareMode": "full",
+             "perfOverlay": false, "hidePipelineBanner": false, "autoMinimize": true, "autoRuntimes": true,
+-            "gameLanguage": "auto", "ultrawide": false, "disableNativeMods": false,
++            "gameLanguage": "auto", "ultrawide": false, "noLetterbox": false, "disableNativeMods": false,
+             "allowTearing": true, "vsync": false, "asyncCompute": true,
+             "weatherFix": false, "rainFix": false, "gpuCrashDiagnostics": false,
+             "dsInput": "auto", "dsTriggers": true, "dsTriggerStrength": "strong",
+diff --git a/launcher/src/controls.ts b/launcher/src/controls.ts
+index 8ff35c38..85ca559b 100644
+--- a/launcher/src/controls.ts
++++ b/launcher/src/controls.ts
+@@ -166,6 +166,12 @@ export const launchFields: LaunchFieldMeta[] = [
+     description: '',
+     control: 'toggle',
+   },
++  {
++    key: 'noLetterbox',
++    label: 'Remove letterboxing',
++    description: '',
++    control: 'toggle',
++  },
+   {
+     key: 'allowTearing',
+     label: 'Allow tearing',
+@@ -480,6 +486,7 @@ export const graphicsTabFields: string[] = [
+   'hdr_paper_white',
+   'resolution',
+   'ultrawide',
++  'noLetterbox',
+   'allowTearing',
+   'vsync',
+   'frame_rate',
+diff --git a/launcher/src/locales/ar.ts b/launcher/src/locales/ar.ts
+index c638ebcd..cdf2f513 100644
+--- a/launcher/src/locales/ar.ts
++++ b/launcher/src/locales/ar.ts
+@@ -155,6 +155,8 @@ export default {
+   "Lower values raise the frame rate, with softer lighting detail.": "القيم الأقل ترفع معدل الإطارات وتنعّم إضاءة الذكاء الاصطناعي.",
+   "Alt+Enter switches between them in game.": "اضغط Alt+Enter للتبديل بين وضع النافذة والوضع بلا حدود.",
+   "Fills 21:9 and wider displays instead of adding black bars.": "يملأ الشاشات بنسبة ‎21:9‎ أو أعرض دون أشرطة سوداء.",
++  "Remove letterboxing": "إزالة الأشرطة السينمائية",
++  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "يزيل الأشرطة السوداء أعلى وأسفل المشاهد السينمائية وكاميرا الخمول.",
+   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "يمنع تمزق الصورة، لكنه قد يؤخّر الاستجابة للأوامر.",
+   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "يحدّ «تلقائي» السرعة إلى 60 FPS. للمعالجات القديمة جرّب 40 مع توليد الإطارات 2x. يزيد 120 حمل المعالج.",
+   "Adjusts mid-tone brightness in SDR. Higher values look darker.": "يضبط سطوع الدرجات المتوسطة في SDR. القيم الأعلى أغمق.",
+diff --git a/launcher/src/locales/de.ts b/launcher/src/locales/de.ts
+index 3a29c59b..6282367c 100644
+--- a/launcher/src/locales/de.ts
++++ b/launcher/src/locales/de.ts
+@@ -155,6 +155,8 @@ export default {
+   "Lower values raise the frame rate, with softer lighting detail.": "Niedrigere Werte erhöhen die FPS und machen die KI-Beleuchtung weicher.",
+   "Alt+Enter switches between them in game.": "Mit Alt+Enter wechselst du zwischen Fenstermodus und randlosem Fenster.",
+   "Fills 21:9 and wider displays instead of adding black bars.": "Füllt Bildschirme ab 21:9 ohne schwarze Balken.",
++  "Remove letterboxing": "Kinobalken entfernen",
++  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "Entfernt die schwarzen Balken oben und unten in Zwischensequenzen und bei der Leerlaufkamera.",
+   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "Verhindert Bildrisse, kann aber die Eingabe verzögern.",
+   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "Auto begrenzt auf 60 FPS. Bei älteren CPUs 40 + 2x Frame Generation probieren. 120 belastet die CPU stärker.",
+   "Adjusts mid-tone brightness in SDR. Higher values look darker.": "Regelt SDR-Mitteltöne. Höhere Werte wirken dunkler.",
+diff --git a/launcher/src/locales/es.ts b/launcher/src/locales/es.ts
+index 0b0b9abb..01bc5fe7 100644
+--- a/launcher/src/locales/es.ts
++++ b/launcher/src/locales/es.ts
+@@ -155,6 +155,8 @@ export default {
+   "Lower values raise the frame rate, with softer lighting detail.": "Los valores bajos aumentan los FPS y suavizan la iluminación por IA.",
+   "Alt+Enter switches between them in game.": "Pulsa Alt+Enter para alternar entre el modo ventana y el modo sin bordes.",
+   "Fills 21:9 and wider displays instead of adding black bars.": "Llena pantallas 21:9 o más anchas sin bandas negras.",
++  "Remove letterboxing": "Quitar bandas negras",
++  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "Quita las bandas negras superior e inferior de las cinemáticas y de la cámara de inactividad.",
+   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "Evita los cortes de imagen (tearing), pero puede aumentar la latencia de entrada.",
+   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "Auto limita a 60 FPS. En CPU antiguas, prueba 40 + generación de fotogramas 2x. 120 exige más a la CPU.",
+   "Adjusts mid-tone brightness in SDR. Higher values look darker.": "Ajusta los tonos medios en SDR. Los valores altos oscurecen la imagen.",
+diff --git a/launcher/src/locales/fr.ts b/launcher/src/locales/fr.ts
+index 0ed891f1..5d8d1509 100644
+--- a/launcher/src/locales/fr.ts
++++ b/launcher/src/locales/fr.ts
+@@ -156,6 +156,8 @@ export default {
+   "Lower values raise the frame rate, with softer lighting detail.": "Baissez la valeur pour gagner des FPS avec un éclairage IA plus doux.",
+   "Alt+Enter switches between them in game.": "Appuyez sur Alt+Entrée pour passer du mode fenêtré au mode sans bordure et inversement.",
+   "Fills 21:9 and wider displays instead of adding black bars.": "Remplit les écrans 21:9 et plus larges sans bandes noires.",
++  "Remove letterboxing": "Supprimer les bandes noires",
++  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "Supprime les bandes noires en haut et en bas des cinématiques et de la caméra d’inactivité.",
+   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "Évite les déchirures d’image, mais peut retarder la réponse aux commandes.",
+   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "Automatique limite à 60 FPS. Sur les anciens CPU, essayez 40 + génération d’images 2x. 120 sollicite davantage le CPU.",
+   "Adjusts mid-tone brightness in SDR. Higher values look darker.": "Règle les tons moyens en SDR. Une valeur élevée assombrit l’image.",
+diff --git a/launcher/src/locales/it.ts b/launcher/src/locales/it.ts
+index 5c61817f..743ecf3b 100644
+--- a/launcher/src/locales/it.ts
++++ b/launcher/src/locales/it.ts
+@@ -155,6 +155,8 @@ export default {
+   "Lower values raise the frame rate, with softer lighting detail.": "Valori inferiori aumentano gli FPS e ammorbidiscono l’illuminazione IA.",
+   "Alt+Enter switches between them in game.": "Premi Alt+Enter per passare dalla modalità in finestra a quella senza bordi e viceversa.",
+   "Fills 21:9 and wider displays instead of adding black bars.": "Riempie schermi da 21:9 in su senza bande nere.",
++  "Remove letterboxing": "Rimuovi bande nere",
++  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "Rimuove le bande nere in alto e in basso nelle scene d’intermezzo e nella telecamera di inattività.",
+   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "Evita il tearing dello schermo, ma può aumentare il ritardo dei comandi.",
+   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "Auto limita a 60 FPS. Su CPU meno recenti prova 40 + generazione fotogrammi 2x. 120 impegna di più la CPU.",
+   "Adjusts mid-tone brightness in SDR. Higher values look darker.": "Regola i toni medi in SDR. Valori più alti scuriscono l’immagine.",
+diff --git a/launcher/src/locales/ja.ts b/launcher/src/locales/ja.ts
+index f09326e6..63e96a8b 100644
+--- a/launcher/src/locales/ja.ts
++++ b/launcher/src/locales/ja.ts
+@@ -156,6 +156,8 @@ export default {
+   "Lower values raise the frame rate, with softer lighting detail.": "値を下げると FPS が上がり、AI による照明が柔らかくなります。",
+   "Alt+Enter switches between them in game.": "Alt+Enter でウィンドウとボーダーレスを切り替えます。",
+   "Fills 21:9 and wider displays instead of adding black bars.": "21:9以上の画面を黒帯なしで表示します。",
++  "Remove letterboxing": "黒帯を除去",
++  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "カットシーンと放置時カメラの上下の黒帯を除去します。",
+   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "ティアリングを防ぎますが、入力遅延が増えることがあります。",
+   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "「自動」は上限 60 FPS。旧型 CPU では 40 + 2 倍フレーム生成をお試しください。120 は CPU 負荷が増えます。",
+   "Adjusts mid-tone brightness in SDR. Higher values look darker.": "SDRの中間調を調整します。値を上げると暗くなります。",
+diff --git a/launcher/src/locales/ko.ts b/launcher/src/locales/ko.ts
+index 219e91dc..15e9492f 100644
+--- a/launcher/src/locales/ko.ts
++++ b/launcher/src/locales/ko.ts
+@@ -155,6 +155,8 @@ export default {
+   "Lower values raise the frame rate, with softer lighting detail.": "값을 낮추면 FPS가 높아지고 AI 조명이 부드러워집니다.",
+   "Alt+Enter switches between them in game.": "Alt+Enter를 누르면 창 모드와 테두리 없는 창 모드가 전환됩니다.",
+   "Fills 21:9 and wider displays instead of adding black bars.": "21:9 이상의 화면을 검은 띠 없이 채웁니다.",
++  "Remove letterboxing": "레터박스 제거",
++  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "컷신과 대기 카메라의 위아래 검은 띠를 제거합니다.",
+   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "화면 찢어짐을 방지하지만 입력 지연이 늘어날 수 있습니다.",
+   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "자동은 60 FPS로 제한합니다. 구형 CPU에서는 40 + 2배 프레임 생성을 권장합니다. 120은 CPU 부하가 커집니다.",
+   "Adjusts mid-tone brightness in SDR. Higher values look darker.": "SDR 중간톤을 조정합니다. 값이 높을수록 어둡습니다.",
+diff --git a/launcher/src/locales/pl.ts b/launcher/src/locales/pl.ts
+index 0eb812c7..f390f889 100644
+--- a/launcher/src/locales/pl.ts
++++ b/launcher/src/locales/pl.ts
+@@ -155,6 +155,8 @@ export default {
+   "Lower values raise the frame rate, with softer lighting detail.": "Niższe wartości zwiększają FPS i zmiękczają oświetlenie SI.",
+   "Alt+Enter switches between them in game.": "Naciśnij Alt+Enter, by przełączyć się między oknem a trybem bez ramek.",
+   "Fills 21:9 and wider displays instead of adding black bars.": "Wypełnia ekrany 21:9 i szersze bez czarnych pasów.",
++  "Remove letterboxing": "Usuń czarne pasy",
++  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "Usuwa czarne pasy u góry i u dołu w przerywnikach filmowych i w kamerze bezczynności.",
+   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "Zapobiega rozrywaniu obrazu, ale może zwiększyć opóźnienie sterowania.",
+   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "Auto ogranicza do 60 FPS. Na starszych CPU wypróbuj 40 + generowanie klatek 2x. 120 bardziej obciąża CPU.",
+   "Adjusts mid-tone brightness in SDR. Higher values look darker.": "Reguluje półtony SDR. Wyższe wartości przyciemniają obraz.",
+diff --git a/launcher/src/locales/pt-BR.ts b/launcher/src/locales/pt-BR.ts
+index 8ece8105..c48a4027 100644
+--- a/launcher/src/locales/pt-BR.ts
++++ b/launcher/src/locales/pt-BR.ts
+@@ -155,6 +155,8 @@ export default {
+   "Lower values raise the frame rate, with softer lighting detail.": "Valores menores aumentam os FPS e suavizam a iluminação por IA.",
+   "Alt+Enter switches between them in game.": "Pressione Alt+Enter para alternar entre os modos janela e sem bordas.",
+   "Fills 21:9 and wider displays instead of adding black bars.": "Preenche telas 21:9 e mais largas sem barras pretas.",
++  "Remove letterboxing": "Remover barras pretas",
++  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "Remove as barras pretas superior e inferior das cenas e da câmera de inatividade.",
+   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "Evita cortes na imagem, mas pode aumentar o atraso dos comandos.",
+   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "Auto limita a 60 FPS. Em CPUs antigas, tente 40 + geração de quadros 2x. 120 exige mais da CPU.",
+   "Adjusts mid-tone brightness in SDR. Higher values look darker.": "Ajusta os tons médios em SDR. Valores maiores escurecem a imagem.",
+diff --git a/launcher/src/locales/ru.ts b/launcher/src/locales/ru.ts
+index acc60bb9..0ddc61c0 100644
+--- a/launcher/src/locales/ru.ts
++++ b/launcher/src/locales/ru.ts
+@@ -155,6 +155,8 @@ export default {
+   "Lower values raise the frame rate, with softer lighting detail.": "Меньшие значения повышают FPS и смягчают освещение с ИИ.",
+   "Alt+Enter switches between them in game.": "Нажмите Alt+Enter для переключения между оконным режимом и режимом без рамки.",
+   "Fills 21:9 and wider displays instead of adding black bars.": "Заполняет экраны 21:9 и шире без чёрных полос.",
++  "Remove letterboxing": "Убрать чёрные полосы",
++  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "Убирает чёрные полосы сверху и снизу в кат-сценах и при камере бездействия.",
+   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "Устраняет разрывы изображения, но может увеличить задержку ввода.",
+   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "«Авто» ограничивает частоту до 60 FPS. На старых процессорах попробуйте 40 + генерацию кадров 2x. 120 сильнее нагружает процессор.",
+   "Adjusts mid-tone brightness in SDR. Higher values look darker.": "Регулирует средние тона SDR. Чем выше значение, тем темнее изображение.",
+diff --git a/launcher/src/locales/tr.ts b/launcher/src/locales/tr.ts
+index 4de10219..aaffef9d 100644
+--- a/launcher/src/locales/tr.ts
++++ b/launcher/src/locales/tr.ts
+@@ -155,6 +155,8 @@ export default {
+   "Lower values raise the frame rate, with softer lighting detail.": "Düşük değerler FPS’yi artırır ve yapay zekâ aydınlatmasını yumuşatır.",
+   "Alt+Enter switches between them in game.": "Pencereli ve kenarlıksız mod arasında geçiş yapmak için Alt+Enter'a basın.",
+   "Fills 21:9 and wider displays instead of adding black bars.": "21:9 ve daha geniş ekranları siyah şeritsiz doldurur.",
++  "Remove letterboxing": "Siyah şeritleri kaldır",
++  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "Ara sahnelerde ve boşta kalma kamerasında üstteki ve alttaki siyah şeritleri kaldırır.",
+   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "Ekran yırtılmasını önler ancak giriş gecikmesini artırabilir.",
+   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "Otomatik sınır 60 FPS’dir. Eski işlemcilerde 40 + 2x kare oluşturmayı deneyin. 120 işlemci yükünü artırır.",
+   "Adjusts mid-tone brightness in SDR. Higher values look darker.": "SDR orta tonlarını ayarlar. Yüksek değerler daha koyudur.",
+diff --git a/launcher/src/locales/zh-CN.ts b/launcher/src/locales/zh-CN.ts
+index a752f057..639baba0 100644
+--- a/launcher/src/locales/zh-CN.ts
++++ b/launcher/src/locales/zh-CN.ts
+@@ -155,6 +155,8 @@ export default {
+   "Lower values raise the frame rate, with softer lighting detail.": "调低可提升 FPS，让 AI 光照更柔和。",
+   "Alt+Enter switches between them in game.": "按 Alt+Enter 在窗口和无边框模式之间切换。",
+   "Fills 21:9 and wider displays instead of adding black bars.": "填满 21:9 及更宽的屏幕，不留黑边。",
++  "Remove letterboxing": "移除电影黑边",
++  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "移除过场动画和闲置镜头画面上下的黑边。",
+   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "可防止画面撕裂，但可能增加输入延迟。",
+   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "自动模式上限为 60 FPS。旧款 CPU 可尝试 40 + 2 倍帧生成。120 会增加 CPU 负载。",
+   "Adjusts mid-tone brightness in SDR. Higher values look darker.": "调整 SDR 中间调亮度。值越高，画面越暗。",
+diff --git a/launcher/src/locales/zh-TW.ts b/launcher/src/locales/zh-TW.ts
+index be0f8861..2a70f064 100644
+--- a/launcher/src/locales/zh-TW.ts
++++ b/launcher/src/locales/zh-TW.ts
+@@ -156,6 +156,8 @@ export default {
+   "Lower values raise the frame rate, with softer lighting detail.": "調低可提高 FPS，讓 AI 光照更柔和。",
+   "Alt+Enter switches between them in game.": "按 Alt+Enter 在視窗和無邊框模式之間切換。",
+   "Fills 21:9 and wider displays instead of adding black bars.": "填滿 21:9 及更寬的螢幕，不留黑邊。",
++  "Remove letterboxing": "移除電影黑邊",
++  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "移除過場動畫和閒置鏡頭畫面上下的黑邊。",
+   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "可避免畫面撕裂，但可能增加輸入延遲。",
+   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "自動模式上限為 60 FPS。舊款 CPU 可試試 40 + 2 倍影格生成。120 會增加 CPU 負擔。",
+   "Adjusts mid-tone brightness in SDR. Higher values look darker.": "調整 SDR 中間調亮度。值越高，畫面越暗。",
+diff --git a/launcher/src/pages/settings/copy.ts b/launcher/src/pages/settings/copy.ts
+index 43bd4324..f7ce9e17 100644
+--- a/launcher/src/pages/settings/copy.ts
++++ b/launcher/src/pages/settings/copy.ts
+@@ -123,6 +123,10 @@ export const settingCopy: Record<string, SettingCopy> = {
+     label: 'Ultrawide',
+     description: 'Fills 21:9 and wider displays instead of adding black bars.',
+   },
++  noLetterbox: {
++    label: 'Remove letterboxing',
++    description: 'Removes the black bars at the top and bottom of cutscenes and the idle camera.',
++  },
+   vsync: {
+     label: 'VSync',
+     description: 'Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.',
+diff --git a/launcher/src/pages/settings/sections.ts b/launcher/src/pages/settings/sections.ts
+index e479c97d..6042455f 100644
+--- a/launcher/src/pages/settings/sections.ts
++++ b/launcher/src/pages/settings/sections.ts
+@@ -19,7 +19,7 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
+     ['Experimental', ['neural_rendering', 'neural_rendering_scale']],
+   ],
+   display: [
+-    ['Screen', ['display_mode', 'resolution', 'ultrawide', 'vsync', 'frame_rate']],
++    ['Screen', ['display_mode', 'resolution', 'ultrawide', 'noLetterbox', 'vsync', 'frame_rate']],
+     ['Brightness and HDR', ['gamma', 'hdr', 'hdr_peak_brightness', 'hdr_paper_white', 'hdr_black_level', 'hdr_brightness']],
+     ['Overlays', ['perfOverlay', 'panel_scale', 'perf_alerts', 'hidePipelineBanner']],
+   ],
+diff --git a/launcher/src/types.ts b/launcher/src/types.ts
+index 578dd30f..ad32055b 100644
+--- a/launcher/src/types.ts
++++ b/launcher/src/types.ts
+@@ -58,6 +58,7 @@ export interface LaunchOptions {
+   gameLanguage: string
+   ultrawide: boolean
+   disableNativeMods: boolean
++  noLetterbox: boolean
+   allowTearing: boolean
+   vsync: boolean
+   asyncCompute: boolean
