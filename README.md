@@ -1,54 +1,47 @@
-# VODKA: remove letterboxing
+# VODKA-NoLetterbox
 
-Removes the black cinematic bars in GTA VI cutscenes and on the idle camera when the game runs on [VODKA](https://github.com/skuza-oss/vodka). It is a source patch for VODKA **v0.8.1**, and adds a **Remove letterboxing** toggle to the launcher's Display page. With the toggle off, nothing changes.
+Removes the black cinematic bars in GTA VI cutscenes and on the idle camera. It is a small mod for a stock [VODKA](https://github.com/skuza-oss/vodka): no changes to vodka.exe, and your game files are never touched.
 
-The same change is open as a pull request: [skuza-oss/vodka#340](https://github.com/skuza-oss/vodka/pull/340). Once it is merged you won't need this repo.
+## Install
 
-## Use it
+1. Download **VODKA-NoLetterbox-1.0.0.zip** from the [latest release](https://github.com/weedude12/vodka-no-letterbox/releases/latest) and open it.
+2. Put `VODKA-NoLetterbox.dll` in the `mods` folder beside `vodka.exe`. Make the folder if it isn't there.
+3. Start the game as usual.
 
-This is not a ready-made download: you build VODKA yourself with the patch in it.
+To turn it off, take the DLL out of `mods` and restart the game.
 
-```powershell
-git clone --branch v0.8.1 https://github.com/skuza-oss/vodka
-git clone https://github.com/weedude12/vodka-no-letterbox
-cd vodka
-git apply ..\vodka-no-letterbox\no-letterbox-v0.8.1.patch
-```
+**Not working?** Open `VODKA-NoLetterbox.log`, next to the DLL. It says whether the bars were removed, and why not. If there is no log, the DLL wasn't loaded: check that it is in the right `mods` folder and that native mods aren't turned off in the launcher.
 
-Then build it as VODKA's README says, under "Build from source". Build both `vodka.exe` and the launcher, since the toggle is in the launcher.
+## Limits
 
-Turn it on under **Settings > Display > Remove letterboxing**. Without the launcher, set the environment variable `LARP_NO_LETTERBOX=1` before starting the game.
+- Game build **1.0.2.1** only. On any other build it changes nothing and says so in the log.
+- The intro's title cards are a movie with the bars baked in, so they keep them.
 
 ## How it works
 
-The game works out how tall the bars are with one instruction. Before the game starts, the copy of it in memory is changed so the answer is always 0:
+The game works out how tall the bars are with one instruction. The mod changes the copy of it in memory, so the answer is always 0:
 
 | | Instruction at title+0x1914942 | Bytes |
 |---|---|---|
 | Before | `vmulps xmm0, xmm2, xmm0` | `c5 e8 59 c0` |
 | After | `vxorps xmm0, xmm2, xmm2` | `c5 e8 57 c2` |
 
-With a height of 0 the game makes no bars at all, and they don't slide in. The scene is already drawn behind them, so nothing is stretched. Your game files are not changed.
+With a height of 0 the game makes no bars at all, and they don't slide in. The scene is already drawn behind them, so nothing is stretched. The bytes at and around that spot are checked first, and nothing is written if they differ.
 
-The bytes at and around that spot are checked first. If they don't match, nothing is written and the log gets a warning.
+## Building
 
-## Limits
+Run `build.cmd` (MSVC, Visual Studio 2022 with "Desktop development with C++"). Output: `VODKA-NoLetterbox.dll`.
 
-- Game build **1.0.2.1** only.
-- The intro's title cards are a movie with the bars baked in, so they keep them.
-- The launcher text is translated into VODKA's 13 other languages by machine.
+`build.cmd test` also builds `test.exe`, which checks the DLL against the game image VODKA keeps in its cache, without running the game (see `tests\test.c`).
 
-## Tested
+## As a launcher toggle instead
 
-- In game on an RTX 4080 at 2560x1440: no bars and no slide-in, in cutscenes and on the idle camera. That was with the same memory patch on VODKA 0.6.0.
-- The v0.8.1 version here compiles and passes VODKA's GPU and launcher tests. This exact build has not been run in game.
+The same change is open as a pull request to VODKA, with a **Remove letterboxing** toggle in the launcher: [skuza-oss/vodka#340](https://github.com/skuza-oss/vodka/pull/340). If you build VODKA yourself, `patch\no-letterbox-v0.8.1.patch` is that change for v0.8.1 (`git apply` it). You don't need the mod as well.
 
-## Credits
+## Credits and license
 
 - [DriveLab](https://codefloe.com/eswrg1243124srg/DriveLab) (MIT) found the instruction to patch.
-- [VODKA](https://github.com/skuza-oss/vodka) by skuza and contributors, which this patches.
+- [VODKA](https://github.com/skuza-oss/vodka) by skuza and contributors.
 - Written with the help of Claude Code.
-
-## License
 
 GPL-3.0-or-later, the same as VODKA. See [LICENSE](LICENSE). Not affiliated with Rockstar Games.
