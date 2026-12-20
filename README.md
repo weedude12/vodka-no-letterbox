@@ -2,6 +2,8 @@
 
 Removes the black cinematic bars in GTA VI cutscenes and on the idle camera. It is a small mod for a stock [VODKA](https://github.com/skuza-oss/vodka): no changes to vodka.exe, and your game files are never touched.
 
+> **On VODKA 0.9.0 or newer you don't need this mod.** Letterbox removal is built in there (from [PR #340](https://github.com/skuza-oss/vodka/pull/340)): turn it on with the launcher's letterbox toggle, or set `LARP_NO_LETTERBOX=1`. This DLL is for VODKA 0.8.1. If you leave it in `mods` after updating, it does no harm: it finds nothing to change and says so in its log.
+
 ## Install
 
 1. Download **VODKA-NoLetterbox-1.0.0.zip** from the [latest release](https://github.com/weedude12/vodka-no-letterbox/releases/latest) and open it.
